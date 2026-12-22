@@ -1,6 +1,7 @@
 mod cache;
 mod event;
 mod record;
+mod review;
 mod server;
 mod store;
 
@@ -53,6 +54,12 @@ enum Cmd {
     Explain { id: String },
     /// Rebuild the cache from the record
     Rebuild,
+    /// Review quarantined claims in the browser (local page on 127.0.0.1)
+    Review {
+        /// Port to listen on; 0 picks a free one
+        #[arg(long, default_value_t = 8787)]
+        port: u16,
+    },
 }
 
 #[tokio::main]
@@ -71,7 +78,7 @@ async fn main() -> Result<()> {
             println!("{}", id);
         }
         Cmd::Lift { id, reason } => {
-            store.lift(&id, reason.as_deref())?;
+            store.lift(&id, store::human(), reason.as_deref())?;
             println!("lifted {}", id);
         }
         Cmd::Retract { id, reason } => {
@@ -90,6 +97,9 @@ async fn main() -> Result<()> {
         Cmd::Rebuild => {
             let n = store.rebuild()?;
             println!("replayed {} events", n);
+        }
+        Cmd::Review { port } => {
+            review::run(&mut store, port)?;
         }
     }
     Ok(())

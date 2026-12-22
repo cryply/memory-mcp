@@ -24,6 +24,15 @@ pub struct Claim {
     pub retracted: bool,
 }
 
+// Per-scope totals for the review page.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ScopeCount {
+    pub scope: String,
+    pub quarantine: i64,
+    pub trusted: i64,
+    pub retracted: i64,
+}
+
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS claims (
   id TEXT PRIMARY KEY,
@@ -137,6 +146,50 @@ impl Cache {
             Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
         })?;
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    pub fn scopes(&self) -> Result<Vec<ScopeCount>> {
+        let mut st = self.conn.prepare(
+            "SELECT scope,
+               SUM(CASE WHEN retracted_at IS NULL AND trust = 'quarantine' THEN 1 ELSE 0 END),
+               SUM(CASE WHEN retracted_at IS NULL AND trust = 'trusted' THEN 1 ELSE 0 END),
+               SUM(CASE WHEN retracted_at IS NOT NULL THEN 1 ELSE 0 END)
+             FROM claims GROUP BY scope ORDER BY scope",
+        )?;
+        let rows = st.query_map([], |r| {
+            Ok(ScopeCount {
+                scope: r.get(0)?,
+                quarantine: r.get(1)?,
+                trusted: r.get(2)?,
+                retracted: r.get(3)?,
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    // Lists claims of one scope (or of every scope) in one state, newest first.
+    // Unlike search, it does not add the global scope and it can show
+    // retracted claims. Used by the review page.
+    pub fn list(&self, scope: Option<&str>, state: Option<&str>, limit: usize) -> Result<Vec<Claim>> {
+        let state_sql = match state {
+            Some("quarantine") => "AND retracted_at IS NULL AND trust = 'quarantine'",
+            Some("trusted") => "AND retracted_at IS NULL AND trust = 'trusted'",
+            Some("retracted") => "AND retracted_at IS NOT NULL",
+            _ => "",
+        };
+        let sql = format!(
+            "SELECT id, tx, scope, actor_type, session, origin, src, text, trust, retracted_at
+             FROM claims WHERE (?1 IS NULL OR scope = ?1) {}
+             ORDER BY tx DESC LIMIT ?2",
+            state_sql
+        );
+        let mut st = self.conn.prepare(&sql)?;
+        let mut rows = st.query(params![scope, limit as i64])?;
+        let mut out = Vec::new();
+        while let Some(r) = rows.next()? {
+            out.push(row_to_claim(r)?);
+        }
+        Ok(out)
     }
 
     // Search within the given scopes. Trusted first, then quarantine. Retracted excluded.

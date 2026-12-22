@@ -1,0 +1,392 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>mem review</title>
+<style>
+:root {
+  --bg: #f7f7f5; --fg: #1d1d1b; --muted: #6b6b66; --line: #deded8; --card: #ffffff;
+  --trusted: #2f7d4f; --quarantine: #a86b00; --retracted: #9a3b3b; --accent: #3756a8;
+  --cursor: #eef2fc;
+}
+@media (prefers-color-scheme: dark) {
+  :root { --bg: #161615; --fg: #ececea; --muted: #9b9b95; --line: #33332f; --card: #1f1f1d;
+          --trusted: #6cc191; --quarantine: #e0a84a; --retracted: #e08585; --accent: #8fa8ec;
+          --cursor: #252a38; }
+}
+* { box-sizing: border-box; }
+/* Side padding grows on wide screens so a line of text stays readable. */
+html { --side: max(16px, calc((100vw - 1100px) / 2)); }
+body { margin: 0; font: 14px/1.45 system-ui, sans-serif; background: var(--bg); color: var(--fg); }
+header { position: sticky; top: 0; z-index: 2; background: var(--bg); padding: 12px var(--side);
+         border-bottom: 1px solid var(--line); display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+header h1 { font-size: 16px; margin: 0 12px 0 0; }
+input, select, button { font: inherit; padding: 5px 8px; border: 1px solid var(--line); border-radius: 6px;
+                        background: var(--card); color: var(--fg); }
+button { cursor: pointer; }
+button:disabled { opacity: 0.45; cursor: default; }
+button.lift { color: var(--trusted); border-color: currentColor; }
+button.retract { color: var(--retracted); border-color: currentColor; }
+#scope { max-width: 230px; }
+#q { flex: 0 1 150px; min-width: 90px; }
+#reason { flex: 1 1 140px; min-width: 100px; }
+.bulk { display: flex; gap: 8px; flex: none; }
+#status { padding: 8px var(--side) 0; color: var(--muted); min-height: 30px; }
+#status.err { color: var(--retracted); }
+#keys { padding: 0 var(--side); color: var(--muted); font-size: 12px; }
+kbd { font-family: ui-monospace, monospace; font-size: 11px; padding: 0 4px; border: 1px solid var(--line);
+      border-radius: 4px; background: var(--card); }
+main { padding: 8px var(--side) 40px; }
+.item { background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px;
+        margin: 8px 0; display: flex; gap: 10px; }
+.item.cur { border-color: var(--accent); background: var(--cursor); }
+.item input[type=checkbox] { margin-top: 3px; width: 16px; height: 16px; padding: 0; }
+.body { flex: 1; min-width: 0; }
+.meta { display: flex; flex-wrap: wrap; gap: 8px; color: var(--muted); font-size: 12px; margin-bottom: 4px;
+        align-items: center; }
+.badge { font-weight: 600; font-size: 11px; padding: 1px 7px; border-radius: 10px; border: 1px solid currentColor; }
+.trusted { color: var(--trusted); } .quarantine { color: var(--quarantine); } .retracted { color: var(--retracted); }
+.text { white-space: pre-wrap; word-break: break-word; }
+.acts { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.acts button { font-size: 12px; padding: 2px 8px; }
+.more { margin-top: 8px; padding-top: 8px; border-top: 1px dashed var(--line); font-size: 12px; color: var(--muted); }
+.more dl { display: grid; grid-template-columns: max-content 1fr; gap: 2px 14px; margin: 0; }
+.more dt { color: var(--muted); }
+.more dd { margin: 0; color: var(--fg); word-break: break-word; }
+.more dd.dim { color: var(--muted); }
+.more .src { margin-top: 8px; }
+.more pre { white-space: pre-wrap; word-break: break-word; margin: 4px 0 0; font-family: ui-monospace, monospace;
+            color: var(--fg); max-height: 240px; overflow: auto; }
+.empty { color: var(--muted); padding: 24px 0; text-align: center; }
+</style>
+</head>
+<body>
+<header>
+  <h1>mem review</h1>
+  <select id="scope" title="Scope, with the number of claims in quarantine"></select>
+  <select id="state" title="State">
+    <option value="quarantine">quarantine</option>
+    <option value="trusted">trusted</option>
+    <option value="retracted">retracted</option>
+    <option value="">all states</option>
+  </select>
+  <input type="search" id="q" placeholder="filter text">
+  <input type="text" id="reason" placeholder="reason (optional, stored with the decision)" maxlength="500">
+  <span class="bulk">
+    <button id="liftSel" class="lift" disabled>Lift selected</button>
+    <button id="retractSel" class="retract" disabled>Retract selected</button>
+  </span>
+</header>
+<div id="status"></div>
+<div id="keys">
+  <kbd>j</kbd> <kbd>k</kbd> move &nbsp; <kbd>x</kbd> select &nbsp; <kbd>a</kbd> select all shown &nbsp;
+  <kbd>l</kbd> lift &nbsp; <kbd>r</kbd> retract &nbsp; <kbd>e</kbd> explain &nbsp; <kbd>Esc</kbd> clear selection
+</div>
+<main id="list"></main>
+<script>
+// Claim text comes from agents. It is put on the page with textContent only,
+// never as markup.
+var TOKEN = "__TOKEN__";
+var claims = [];
+var shown = [];
+var selected = {};
+var cursor = 0;
+var opened = {};
+
+function el(id) { return document.getElementById(id); }
+
+function api(method, path, body) {
+  var opt = { method: method, headers: { "X-Review-Token": TOKEN } };
+  if (body) {
+    opt.headers["Content-Type"] = "application/json";
+    opt.body = JSON.stringify(body);
+  }
+  return fetch(path, opt).then(function (r) {
+    return r.json().then(function (j) {
+      if (!r.ok) throw new Error(j.error || ("HTTP " + r.status));
+      return j;
+    });
+  });
+}
+
+function say(text, isError) {
+  var s = el("status");
+  s.textContent = text;
+  s.className = isError ? "err" : "";
+}
+
+function stateOf(c) { return c.retracted ? "retracted" : c.trust; }
+
+function loadScopes() {
+  return api("GET", "/api/scopes").then(function (rows) {
+    var sel = el("scope");
+    var keep = sel.value;
+    sel.textContent = "";
+    var total = 0;
+    rows.forEach(function (r) { total += r.quarantine; });
+    var all = document.createElement("option");
+    all.value = "";
+    all.textContent = "all scopes (" + total + ")";
+    sel.appendChild(all);
+    rows.forEach(function (r) {
+      var o = document.createElement("option");
+      o.value = r.scope;
+      o.textContent = r.scope + " (" + r.quarantine + ")";
+      sel.appendChild(o);
+    });
+    sel.value = keep;
+    if (sel.value !== keep) sel.value = "";
+  });
+}
+
+function loadClaims() {
+  var path = "/api/claims?scope=" + encodeURIComponent(el("scope").value) +
+             "&state=" + encodeURIComponent(el("state").value);
+  return api("GET", path).then(function (rows) {
+    claims = rows;
+    var alive = {};
+    claims.forEach(function (c) { if (selected[c.id]) alive[c.id] = true; });
+    selected = alive;
+    render();
+  });
+}
+
+function reload() {
+  return loadScopes().then(loadClaims).catch(function (e) { say(e.message, true); });
+}
+
+function span(cls, text) {
+  var s = document.createElement("span");
+  if (cls) s.className = cls;
+  s.textContent = text;
+  return s;
+}
+
+function button(cls, text, fn) {
+  var b = document.createElement("button");
+  if (cls) b.className = cls;
+  b.textContent = text;
+  b.onclick = function (ev) { ev.stopPropagation(); fn(); };
+  return b;
+}
+
+function render() {
+  var q = el("q").value.toLowerCase();
+  shown = claims.filter(function (c) {
+    return !q || c.text.toLowerCase().indexOf(q) >= 0 ||
+      (c.origin || "").toLowerCase().indexOf(q) >= 0 ||
+      (c.session || "").toLowerCase().indexOf(q) >= 0;
+  });
+  if (cursor >= shown.length) cursor = Math.max(0, shown.length - 1);
+  var list = el("list");
+  list.textContent = "";
+  if (!shown.length) {
+    var empty = document.createElement("div");
+    empty.className = "empty";
+    empty.textContent = claims.length ? "Nothing matches the filter." : "Nothing here.";
+    list.appendChild(empty);
+  }
+  shown.forEach(function (c, i) {
+    var st = stateOf(c);
+    var item = document.createElement("div");
+    item.className = "item" + (i === cursor ? " cur" : "");
+    item.onclick = function () { cursor = i; render(); };
+
+    var box = document.createElement("input");
+    box.type = "checkbox";
+    box.checked = !!selected[c.id];
+    box.disabled = st === "retracted";
+    box.onclick = function (ev) { ev.stopPropagation(); toggle(c.id); };
+    item.appendChild(box);
+
+    var body = document.createElement("div");
+    body.className = "body";
+    var meta = document.createElement("div");
+    meta.className = "meta";
+    meta.appendChild(span("badge " + st, st));
+    meta.appendChild(span("", c.tx.replace("T", " ").slice(0, 16)));
+    meta.appendChild(span("", c.scope));
+    meta.appendChild(span("", c.actor_type + (c.origin ? " / " + c.origin : "")));
+    if (c.session) meta.appendChild(span("", "session " + c.session));
+    body.appendChild(meta);
+
+    var text = document.createElement("div");
+    text.className = "text";
+    text.textContent = c.text;
+    body.appendChild(text);
+
+    var acts = document.createElement("div");
+    acts.className = "acts";
+    if (st === "quarantine") acts.appendChild(button("lift", "Lift", function () { act(true, [c.id]); }));
+    if (st !== "retracted") acts.appendChild(button("retract", "Retract", function () { act(false, [c.id]); }));
+    acts.appendChild(button("", opened[c.id] ? "Hide details" : "Explain", function () { explain(c.id); }));
+    if (st !== "retracted") {
+      if (c.session) {
+        acts.appendChild(button("", "Select this session", function () {
+          selectWhere(function (x) { return x.session === c.session; });
+        }));
+      }
+      if (c.origin) {
+        acts.appendChild(button("", "Select same origin", function () {
+          selectWhere(function (x) { return x.origin === c.origin; });
+        }));
+      }
+      acts.appendChild(button("", "Select this day", function () {
+        selectWhere(function (x) { return x.tx.slice(0, 10) === c.tx.slice(0, 10); });
+      }));
+    }
+    body.appendChild(acts);
+
+    if (opened[c.id]) body.appendChild(details(opened[c.id]));
+    item.appendChild(body);
+    list.appendChild(item);
+  });
+  var n = Object.keys(selected).length;
+  el("liftSel").disabled = !n;
+  el("retractSel").disabled = !n;
+  el("liftSel").textContent = n ? "Lift selected (" + n + ")" : "Lift selected";
+  el("retractSel").textContent = n ? "Retract selected (" + n + ")" : "Retract selected";
+  var cur = list.querySelector(".cur");
+  if (cur && cur.scrollIntoView) cur.scrollIntoView({ block: "nearest" });
+}
+
+// Everything the record holds about one claim. Agents often give no session
+// and no source text; the panel says so plainly instead of showing nothing.
+function details(ex) {
+  var c = ex.claim;
+  var box = document.createElement("div");
+  box.className = "more";
+  var dl = document.createElement("dl");
+  function row(key, value, dim) {
+    var dt = document.createElement("dt");
+    dt.textContent = key;
+    var dd = document.createElement("dd");
+    dd.textContent = value;
+    if (dim) dd.className = "dim";
+    dl.appendChild(dt);
+    dl.appendChild(dd);
+  }
+  row("id", c.id);
+  row("written", c.tx.replace("T", " ").replace("Z", " UTC"));
+  row("author", c.actor_type);
+  row("origin", c.origin || "not given", !c.origin);
+  row("session", c.session || "not given", !c.session);
+  var near = batch(c);
+  row("batch", near
+    ? near + " other claim(s) on this page with the same origin, written within 5 minutes of this one"
+    : "no other claim on this page with the same origin within 5 minutes", !near);
+  if (ex.history && ex.history.length) {
+    ex.history.forEach(function (e) {
+      row(e.kind, e.tx.replace("T", " ").slice(0, 16) + " by " + e.actor +
+        (e.session ? ", session " + e.session : "") + (e.reason ? ": " + e.reason : ""));
+    });
+  } else {
+    row("decisions", "none yet", true);
+  }
+  box.appendChild(dl);
+  var src = document.createElement("div");
+  src.className = "src";
+  src.textContent = ex.source_text
+    ? "Source text the agent stored with the claim:"
+    : "The agent stored no source text with this claim, so there is nothing here to check it against.";
+  box.appendChild(src);
+  if (ex.source_text) {
+    var pre = document.createElement("pre");
+    pre.textContent = ex.source_text;
+    box.appendChild(pre);
+  }
+  return box;
+}
+
+// How many other loaded claims came from the same origin at about the same
+// time. A claim that arrived in a batch is usually one agent summarizing one
+// conversation.
+function batch(c) {
+  var t = Date.parse(c.tx);
+  var n = 0;
+  claims.forEach(function (x) {
+    if (x.id !== c.id && (x.origin || "") === (c.origin || "") &&
+        Math.abs(Date.parse(x.tx) - t) <= 300000) n++;
+  });
+  return n;
+}
+
+function toggle(id) {
+  if (selected[id]) delete selected[id]; else selected[id] = true;
+  render();
+}
+
+// Selects every shown claim that matches. Works on what is on the page, so
+// the scope, state and text filters narrow it.
+function selectWhere(match) {
+  shown.forEach(function (c) {
+    if (stateOf(c) !== "retracted" && match(c)) selected[c.id] = true;
+  });
+  render();
+}
+
+function explain(id) {
+  if (opened[id]) { delete opened[id]; render(); return; }
+  api("GET", "/api/explain?id=" + encodeURIComponent(id)).then(function (ex) {
+    opened[id] = ex;
+    render();
+  }).catch(function (e) { say(e.message, true); });
+}
+
+function act(lift, ids) {
+  if (!ids.length) return;
+  if (!lift && !window.confirm("Retract " + ids.length + " claim(s)? A retracted claim stays in the record but cannot be reopened.")) return;
+  var body = { ids: ids, reason: el("reason").value };
+  api("POST", lift ? "/api/lift" : "/api/retract", body).then(function (out) {
+    var msg = (lift ? "lifted " : "retracted ") + out.done.length;
+    if (out.skipped.length) {
+      msg += ", skipped " + out.skipped.length + " (" + out.skipped.map(function (s) { return s.why; }).join(", ") + ")";
+    }
+    out.done.forEach(function (id) { delete selected[id]; delete opened[id]; });
+    // A reason belongs to one decision. Left in place it would be stored
+    // with the next, unrelated one.
+    el("reason").value = "";
+    say(msg, false);
+    return reload();
+  }).catch(function (e) { say(e.message, true); });
+}
+
+function selectedIds() { return Object.keys(selected); }
+
+el("liftSel").onclick = function () { act(true, selectedIds()); };
+el("retractSel").onclick = function () { act(false, selectedIds()); };
+el("scope").onchange = function () { cursor = 0; loadClaims().catch(function (e) { say(e.message, true); }); };
+el("state").onchange = function () { cursor = 0; loadClaims().catch(function (e) { say(e.message, true); }); };
+el("q").oninput = function () { cursor = 0; render(); };
+
+document.addEventListener("keydown", function (ev) {
+  var tag = (ev.target.tagName || "").toLowerCase();
+  if (ev.key === "Escape") {
+    if (tag === "input" || tag === "select") { ev.target.blur(); return; }
+    selected = {};
+    render();
+    return;
+  }
+  if (tag === "input" || tag === "select" || tag === "textarea") return;
+  if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
+  var c = shown[cursor];
+  if (ev.key === "j") { if (cursor < shown.length - 1) cursor++; render(); }
+  else if (ev.key === "k") { if (cursor > 0) cursor--; render(); }
+  else if (ev.key === "a") {
+    shown.forEach(function (x) { if (stateOf(x) !== "retracted") selected[x.id] = true; });
+    render();
+  }
+  else if (!c) { return; }
+  else if (ev.key === "x") { if (stateOf(c) !== "retracted") toggle(c.id); }
+  else if (ev.key === "l") { if (stateOf(c) === "quarantine") act(true, [c.id]); }
+  else if (ev.key === "r") { if (stateOf(c) !== "retracted") act(false, [c.id]); }
+  else if (ev.key === "e") { explain(c.id); }
+  else { return; }
+  ev.preventDefault();
+});
+
+reload();
+</script>
+</body>
+</html>

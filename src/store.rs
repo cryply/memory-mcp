@@ -1,7 +1,7 @@
 use anyhow::{anyhow, Result};
 use std::path::Path;
 
-use crate::cache::{Cache, Claim};
+use crate::cache::{Cache, Claim, ScopeCount};
 use crate::event::{Actor, ActorType, Event, Kind};
 use crate::record::Record;
 
@@ -83,13 +83,13 @@ impl Store {
         Ok(ev.id)
     }
 
-    pub fn lift(&mut self, id: &str, reason: Option<&str>) -> Result<()> {
+    pub fn lift(&mut self, id: &str, actor: Actor, reason: Option<&str>) -> Result<()> {
         self.sync()?;
         let claim = self
             .cache
             .get(id)?
             .ok_or_else(|| anyhow!("unknown claim {}", id))?;
-        let mut ev = Event::new(Kind::Lift, human(), &claim.scope);
+        let mut ev = Event::new(Kind::Lift, actor, &claim.scope);
         ev.target = Some(id.to_string());
         ev.reason = reason.map(|s| s.to_string());
         self.commit(&ev)
@@ -105,6 +105,26 @@ impl Store {
         ev.target = Some(id.to_string());
         ev.reason = reason.map(|s| s.to_string());
         self.commit(&ev)
+    }
+
+    pub fn get(&mut self, id: &str) -> Result<Option<Claim>> {
+        self.sync()?;
+        self.cache.get(id)
+    }
+
+    pub fn scopes(&mut self) -> Result<Vec<ScopeCount>> {
+        self.sync()?;
+        self.cache.scopes()
+    }
+
+    pub fn list(
+        &mut self,
+        scope: Option<&str>,
+        state: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<Claim>> {
+        self.sync()?;
+        self.cache.list(scope, state, limit)
     }
 
     pub fn recall(&mut self, scope: &str, query: &str, limit: usize) -> Result<Vec<Claim>> {
@@ -155,6 +175,15 @@ pub fn human() -> Actor {
         kind: ActorType::Human,
         session: None,
         origin: Some("cli".to_string()),
+    }
+}
+
+// The owner acting through the review page.
+pub fn reviewer() -> Actor {
+    Actor {
+        kind: ActorType::Human,
+        session: None,
+        origin: Some("review".to_string()),
     }
 }
 

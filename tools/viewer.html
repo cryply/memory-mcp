@@ -1,0 +1,191 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>mem viewer</title>
+<style>
+:root {
+  --bg: #f7f7f5; --fg: #1d1d1b; --muted: #6b6b66; --line: #deded8; --card: #ffffff;
+  --trusted: #2f7d4f; --quarantine: #a86b00; --retracted: #9a3b3b; --accent: #3756a8;
+}
+@media (prefers-color-scheme: dark) {
+  :root { --bg: #161615; --fg: #ececea; --muted: #9b9b95; --line: #33332f; --card: #1f1f1d;
+          --trusted: #6cc191; --quarantine: #e0a84a; --retracted: #e08585; --accent: #8fa8ec; }
+}
+* { box-sizing: border-box; }
+body { margin: 0; font: 14px/1.45 system-ui, sans-serif; background: var(--bg); color: var(--fg); }
+header { padding: 16px; border-bottom: 1px solid var(--line); display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+header h1 { font-size: 16px; margin: 0 12px 0 0; }
+input, select, button { font: inherit; padding: 5px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--card); color: var(--fg); }
+button { cursor: pointer; }
+#drop { margin: 16px; padding: 28px; border: 2px dashed var(--line); border-radius: 10px; text-align: center; color: var(--muted); }
+#drop.over { border-color: var(--accent); color: var(--accent); }
+#stats { padding: 0 16px; color: var(--muted); }
+#stats b { color: var(--fg); }
+main { padding: 8px 16px 40px; }
+.item { background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; margin: 8px 0; }
+.meta { display: flex; flex-wrap: wrap; gap: 8px; color: var(--muted); font-size: 12px; margin-bottom: 4px; align-items: center; }
+.badge { font-weight: 600; font-size: 11px; padding: 1px 7px; border-radius: 10px; border: 1px solid currentColor; }
+.trusted { color: var(--trusted); } .quarantine { color: var(--quarantine); } .retracted { color: var(--retracted); }
+.text { white-space: pre-wrap; word-break: break-word; }
+.hist { margin-top: 6px; font-size: 12px; color: var(--muted); }
+.cmd { font-family: ui-monospace, monospace; font-size: 12px; }
+code { font-family: ui-monospace, monospace; }
+</style>
+</head>
+<body>
+<header>
+  <h1>mem viewer</h1>
+  <input type="file" id="files" multiple accept=".jsonl">
+  <input type="search" id="q" placeholder="search text">
+  <select id="scope"><option value="">all scopes</option></select>
+  <select id="trust">
+    <option value="">all states</option>
+    <option value="quarantine">quarantine</option>
+    <option value="trusted">trusted</option>
+    <option value="retracted">retracted</option>
+  </select>
+  <select id="actor"><option value="">all actors</option><option>agent</option><option>human</option></select>
+  <select id="order"><option value="desc">newest first</option><option value="asc">oldest first</option></select>
+</header>
+<div id="drop">Drop the files from <code>data/record/log/*.jsonl</code> here, or pick them above. Read only, nothing leaves this page.</div>
+<div id="stats"></div>
+<main id="list"></main>
+<script>
+// Mirrors cache.rs: a human claim is trusted, an agent claim goes to quarantine,
+// only a human lift makes a claim trusted, a retract closes it.
+var claims = {};
+var history = {};
+
+function reset() { claims = {}; history = {}; }
+
+function applyEvent(ev) {
+  if (ev.kind === "claim") {
+    if (claims[ev.id]) return;
+    claims[ev.id] = {
+      id: ev.id, tx: ev.tx, scope: ev.scope, actor: ev.actor ? ev.actor.type : "?",
+      origin: ev.actor && ev.actor.origin ? ev.actor.origin : "",
+      session: ev.actor && ev.actor.session ? ev.actor.session : "",
+      src: ev.src || "", text: ev.text || "",
+      trust: ev.actor && ev.actor.type === "human" ? "trusted" : "quarantine",
+      retracted: null
+    };
+  } else if (ev.kind === "lift" || ev.kind === "retract") {
+    var t = ev.target;
+    if (!t) return;
+    (history[t] = history[t] || []).push(ev);
+  }
+}
+
+function resolve() {
+  Object.keys(history).forEach(function (t) {
+    var c = claims[t];
+    if (!c) return;
+    history[t].sort(function (a, b) { return a.tx < b.tx ? -1 : 1; });
+    history[t].forEach(function (ev) {
+      if (ev.kind === "lift" && ev.actor && ev.actor.type === "human") c.trust = "trusted";
+      if (ev.kind === "retract" && !c.retracted) c.retracted = ev.tx;
+    });
+  });
+}
+
+function loadTexts(texts) {
+  reset();
+  var bad = 0;
+  texts.forEach(function (txt) {
+    txt.split("\n").forEach(function (line) {
+      line = line.trim();
+      if (!line) return;
+      try { applyEvent(JSON.parse(line)); } catch (e) { bad++; }
+    });
+  });
+  resolve();
+  var scopes = {};
+  Object.values(claims).forEach(function (c) { scopes[c.scope] = 1; });
+  var sel = document.getElementById("scope");
+  sel.innerHTML = '<option value="">all scopes</option>';
+  Object.keys(scopes).sort().forEach(function (s) {
+    var o = document.createElement("option"); o.value = s; o.textContent = s; sel.appendChild(o);
+  });
+  document.getElementById("drop").style.display = "none";
+  render(bad);
+}
+
+function state(c) { return c.retracted ? "retracted" : c.trust; }
+
+function render(bad) {
+  var q = document.getElementById("q").value.toLowerCase();
+  var sc = document.getElementById("scope").value;
+  var tr = document.getElementById("trust").value;
+  var ac = document.getElementById("actor").value;
+  var desc = document.getElementById("order").value === "desc";
+  var all = Object.values(claims);
+  var counts = { trusted: 0, quarantine: 0, retracted: 0 };
+  all.forEach(function (c) { counts[state(c)]++; });
+  var rows = all.filter(function (c) {
+    return (!sc || c.scope === sc) && (!tr || state(c) === tr) && (!ac || c.actor === ac) &&
+      (!q || c.text.toLowerCase().indexOf(q) >= 0 || c.origin.toLowerCase().indexOf(q) >= 0);
+  }).sort(function (a, b) { return (a.tx < b.tx ? -1 : 1) * (desc ? -1 : 1); });
+
+  document.getElementById("stats").innerHTML =
+    "<b>" + all.length + "</b> claims: <span class='trusted'>" + counts.trusted + " trusted</span>, " +
+    "<span class='quarantine'>" + counts.quarantine + " quarantine</span>, " +
+    "<span class='retracted'>" + counts.retracted + " retracted</span>. Showing " + rows.length +
+    (bad ? ". Skipped " + bad + " bad lines" : "") + ".";
+
+  var list = document.getElementById("list");
+  list.innerHTML = "";
+  rows.forEach(function (c) {
+    var st = state(c);
+    var div = document.createElement("div"); div.className = "item";
+    var meta = document.createElement("div"); meta.className = "meta";
+    meta.appendChild(span("badge " + st, st));
+    meta.appendChild(span("", c.tx.replace("T", " ").slice(0, 16)));
+    meta.appendChild(span("", c.scope));
+    meta.appendChild(span("", c.actor + (c.origin ? " / " + c.origin : "")));
+    var b = document.createElement("button"); b.className = "cmd";
+    var cmd = st === "quarantine" ? "memory-mcp lift " + c.id : "memory-mcp explain " + c.id;
+    b.textContent = "copy: " + (st === "quarantine" ? "lift" : "explain");
+    b.title = cmd;
+    b.onclick = function () { copy(cmd, b); };
+    meta.appendChild(b);
+    div.appendChild(meta);
+    var t = document.createElement("div"); t.className = "text"; t.textContent = c.text; div.appendChild(t);
+    var h = history[c.id];
+    if (h && h.length) {
+      var hd = document.createElement("div"); hd.className = "hist";
+      hd.textContent = h.map(function (ev) {
+        return ev.tx.slice(0, 16).replace("T", " ") + " " + ev.kind + " by " + (ev.actor ? ev.actor.type : "?") +
+          (ev.reason ? ": " + ev.reason : "");
+      }).join("  |  ");
+      div.appendChild(hd);
+    }
+    list.appendChild(div);
+  });
+}
+
+function span(cls, txt) { var s = document.createElement("span"); if (cls) s.className = cls; s.textContent = txt; return s; }
+
+function copy(text, btn) {
+  var done = function () { var o = btn.textContent; btn.textContent = "copied"; setTimeout(function () { btn.textContent = o; }, 1200); };
+  if (navigator.clipboard) { navigator.clipboard.writeText(text).then(done, function () { prompt("Copy:", text); }); }
+  else { prompt("Copy:", text); }
+}
+
+function readFiles(fileList) {
+  var files = Array.prototype.slice.call(fileList).filter(function (f) { return /\.jsonl$/i.test(f.name); });
+  Promise.all(files.map(function (f) { return f.text(); })).then(loadTexts);
+}
+
+document.getElementById("files").onchange = function (e) { readFiles(e.target.files); };
+["q", "scope", "trust", "actor", "order"].forEach(function (id) {
+  document.getElementById(id).addEventListener("input", function () { render(0); });
+});
+var drop = document.getElementById("drop");
+document.addEventListener("dragover", function (e) { e.preventDefault(); drop.classList.add("over"); });
+document.addEventListener("dragleave", function () { drop.classList.remove("over"); });
+document.addEventListener("drop", function (e) { e.preventDefault(); drop.classList.remove("over"); readFiles(e.dataTransfer.files); });
+</script>
+</body>
+</html>

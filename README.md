@@ -64,6 +64,29 @@ memory-mcp --dir ./data rebuild
 
 `MEMORY_DIR` can replace `--dir`.
 
+## Review page
+
+```
+memory-mcp --dir ./data review
+```
+
+Starts a page on `http://127.0.0.1:8787/` (`--port` changes it) that lists the
+claims waiting in quarantine, by scope, and lets the owner lift or retract
+them: one at a time, a selection, or everything one session wrote. Keys:
+`j`/`k` move, `x` select, `l` lift, `r` retract, `e` show where the claim
+came from. An optional reason is stored with the decision.
+
+The page writes through the same code as the CLI, so a lift made here is an
+ordinary `lift` event in the record, with origin `review`. Nothing is
+deleted: retract closes a claim and keeps its history.
+
+It listens on 127.0.0.1 only and stops with Ctrl+C. Calls need a token that
+is generated at start and lives in the page, and the Host and Origin headers
+must name this server, so another web page open in the same browser cannot
+lift anything. Claim text is shown as text, never as markup. This does not
+stop a process that runs as you: it can read the token, just as it can run
+the CLI. See item 1 in [BACKLOG.md](BACKLOG.md).
+
 ## Git record
 
 ```
@@ -117,8 +140,8 @@ OpenCode (`opencode.json`):
    above, restart the application.
 2. Paste the rules into personal preferences (Claude, Settings, Your Claude);
    the text is in `docs/claude-rules.md`, Variant C.
-3. Every few days: `memory-mcp --dir /path/to/data show --scope project:<name>`,
-   then `lift` or `retract` the lines marked `?`.
+3. Every few days: `memory-mcp --dir /path/to/data review`, then lift or
+   retract what is waiting in quarantine.
 
 Checked in a fresh task: the agent calls recall on its own at the start.
 
@@ -130,6 +153,9 @@ Claude Code and Claude desktop.
 - as_of(t) view
 - valid-time intervals (only transaction time now)
 - remote transport for sandboxed agents
+
+Planned work, including signed lifts and a hash-chained record, is in
+[BACKLOG.md](BACKLOG.md).
 
 ## License
 
